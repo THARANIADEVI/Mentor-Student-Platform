@@ -19,9 +19,13 @@ def test_auth_session_chat_and_collaboration():
             assert ws.receive_json()['type']=='init'
             ws.send_json({'type':'code','code':'print(42)'})
             ws.send_json({'type':'language','language':'python'})
+            ws.send_json({'type':'snapshot'})
+            assert ws.receive_json()['type']=='snapshot_saved'
             ws.send_json({'type':'chat','message':'hello'})
         room=client.get(f'/api/sessions/{sid}',headers=mh).json()
         assert room['code']=='print(42)' and room['language']=='python'
         messages=client.get(f'/api/sessions/{sid}/messages',headers=mh).json()
         assert any(m['message']=='hello' for m in messages)
+        snapshots=client.get(f'/api/sessions/{sid}/snapshots',headers=mh).json()
+        assert snapshots and snapshots[0]['code']=='print(42)' and snapshots[0]['language']=='python'
         assert client.post(f'/api/sessions/end?session_id={sid}',headers=mh).json()['status']=='ended'

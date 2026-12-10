@@ -8,7 +8,7 @@ from sqlalchemy import or_
 from jose import jwt, JWTError
 from .config import settings
 from .database import Base, engine, get_db
-from .models import User, Role, MentorSession, SessionStatus, Message
+from .models import User, Role, MentorSession, SessionStatus, Message, CodeSnapshot
 from .auth import hash_password, check_password, make_token, current_user
 
 Base.metadata.create_all(bind=engine)
@@ -98,6 +98,10 @@ def get_session(session_id:int,db:Session=Depends(get_db),u:User=Depends(current
 def get_messages(session_id:int,db:Session=Depends(get_db),u:User=Depends(current_user)):
     s=db.get(MentorSession,session_id);participant(s,u)
     return [{"id":m.id,"sender_id":m.sender_id,"message":m.message,"kind":m.kind,"timestamp":m.timestamp.isoformat()} for m in db.query(Message).filter_by(session_id=session_id).order_by(Message.timestamp).all()]
+@app.get("/api/sessions/{session_id}/snapshots")
+def get_snapshots(session_id:int,db:Session=Depends(get_db),u:User=Depends(current_user)):
+    s=db.get(MentorSession,session_id);participant(s,u)
+    return [{"id":x.id,"author_id":x.author_id,"code":x.code,"language":x.language,"created_at":x.created_at.isoformat()} for x in db.query(CodeSnapshot).filter_by(session_id=session_id).order_by(CodeSnapshot.created_at.desc()).limit(50).all()]
 class Hub:
     def __init__(self): self.rooms:dict[int,set[WebSocket]]={}
     async def connect(self,room,ws): await ws.accept();self.rooms.setdefault(room,set()).add(ws)
@@ -140,6 +144,9 @@ async def session_ws(ws:WebSocket,session_id:int,token:str=Query(...),db:Session
                 language=data.get("language")
                 if language not in ("javascript","python"):continue
                 s.language=language;db.commit();await hub.broadcast(session_id,{"type":"language","language":language,"sender_id":user.id},exclude=ws)
+            elif kind=="snapshot":
+                snap=CodeSnapshot(session_id=session_id,author_id=user.id,code=s.code,language=s.language);db.add(snap);db.commit();db.refresh(snap)
+                await ws.send_json({"type":"snapshot_saved","id":snap.id,"created_at":snap.created_at.isoformat()})
             elif kind=="cursor":
                 p=data.get("position",{});line=max(1,min(100000,int(p.get("lineNumber",1)))) if isinstance(p,dict) else 1;col=max(1,min(10000,int(p.get("column",1)))) if isinstance(p,dict) else 1
                 await hub.broadcast(session_id,{"type":"cursor","position":{"lineNumber":line,"column":col},"sender_id":user.id},exclude=ws)
