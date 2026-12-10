@@ -1,25 +1,45 @@
-# Mentor–Student Platform
+ï»¿# Mentorâ€“Student Coding Platform
 
-Python-first API for one-on-one mentor/student sessions. The specification calls for a Next.js frontend; this repository starts with the FastAPI backend and includes a frontend workspace placeholder.
+A collaborative mentoring app with a Next.js/TypeScript frontend and FastAPI backend. Core features include role-based accounts, scheduled sessions, room-code invitations, Monaco live editing in JavaScript/Python, cursor updates, persistent session chat, WebRTC calls, camera/microphone controls, and screen sharing.
 
-## Backend
+## Run locally
+
+Backend (Python 3.11+):
 
 ```powershell
 cd backend
 Copy-Item .env.example .env
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -e .
+pip install -e ".[test]"
 uvicorn app.main:app --reload --port 8000
 ```
 
-OpenAPI docs: http://localhost:8000/docs. SQLite is used for local development. Set `DATABASE_URL` to a PostgreSQL connection string for deployment and set a unique `JWT_SECRET`. Configure `CORS_ORIGINS` for the frontend origin.
+Frontend (Node 20+):
 
-## API overview
+```powershell
+cd frontend
+Copy-Item .env.local.example .env.local
+npm ci
+npm run dev
+```
 
-- `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/me`
-- `POST /api/sessions/create`, `POST /api/sessions/join?session_id=…`, `POST /api/sessions/end?session_id=…`, `GET /api/sessions/{id}`
-- `GET /api/sessions/{id}/messages`
-- `WS /ws/session/{id}?token=…` events: `chat`, `code`, `offer`, `answer`, `ice`, `typing`
+Open http://localhost:3000. API docs are at http://localhost:8000/docs. SQLite is the local default. For PostgreSQL, set `DATABASE_URL` and configure `CORS_ORIGINS` and a unique `JWT_SECRET` in the backend environment.
 
-WebRTC media runs in the browser; WebSocket events carry signaling only. The current in-memory WebSocket room manager supports one API process. Use Redis Pub/Sub before running multiple workers. Supabase Auth, Redis, deployment, and the Next.js UI are follow-up integrations.
+## Routes
+
+- Auth: `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/me`
+- Sessions: `POST /api/sessions/create`, `POST /api/sessions/join`, `POST /api/sessions/end`, `GET /api/sessions`, `GET /api/sessions/{id}`
+- Messages: `GET /api/sessions/{id}/messages`
+- Realtime: `WS /ws/session/{id}?token=...` (chat, code, cursor, language, SDP/ICE)
+
+## Checks
+
+```powershell
+cd backend
+python -m pytest -q
+cd ..\frontend
+npm run build
+```
+
+WebRTC streams media directly between browsers. The included signaling and STUN setup supports development; production networks may require TURN. The in-memory WebSocket room manager is single-process; use shared Pub/Sub before horizontally scaling the API.
