@@ -1,22 +1,38 @@
-﻿import json
+﻿import asyncio
+import json
+import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from datetime import datetime, timedelta, timezone
+from collections import defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+import jwt
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from jose import JWTError, jwt
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_, text
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import Session
 
 from .auth import check_password, current_user, hash_password, make_token
-from .config import settings
+from .config import settings, validate_settings
 from .database import Base, engine, get_db
 from .models import (
     AvailabilitySlot,
@@ -26,8 +42,8 @@ from .models import (
     Goal,
     GoalStatus,
     MentorPackage,
-    Message,
     MentorSession,
+    Message,
     Resource,
     Review,
     Role,
@@ -38,6 +54,14 @@ from .models import (
     WhiteboardEvent,
 )
 
+try:  # POSIX only
+    import resource as _resource
+except ImportError:  # pragma: no cover - Windows
+    _resource = None
+
+logger = logging.getLogger("mentor_platform")
+validate_settings()
+
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
@@ -46,13 +70,109 @@ app = FastAPI(
     description="1-on-1 mentoring with live code, WebRTC, chat, discovery, goals and reviews.",
     openapi_url="/api/openapi.json",
 )
+
+cors_origins = [x.strip() for x in settings.cors_origins.split(",") if x.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[x.strip() for x in settings.cors_origins.split(",") if x.strip()],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=cors_origins,
+    # Credentialed CORS with a wildcard origin is unsafe and invalid in browsers.
+    allow_credentials="*" not in cors_origins,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.exception_handler(SATimeoutError)
+async def _db_pool_timeout(_request: Request, _exc: Exception):
+    logger.warning("Database connection pool exhausted: %s", engine.pool.status())
+    return JSONResponse(
+        {"detail": "Server is busy. Please retry shortly."},
+        status_code=503,
+        headers={"Retry-After": "1"},
+    )
+
+
+@app.exception_handler(OperationalError)
+async def _db_operational_error(_request: Request, _exc: Exception):
+    logger.exception("Database operational error")
+    return JSONResponse(
+        {"detail": "Database temporarily unavailable. Please retry."},
+        status_code=503,
+        headers={"Retry-After": "1"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Abuse protection, request limits and security headers
+# ---------------------------------------------------------------------------
+
+_rate_lock = threading.Lock()
+_rate_windows: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _rate_limited(bucket: str, limit: int, window_seconds: float = 60.0) -> bool:
+    now = time.monotonic()
+    with _rate_lock:
+        entries = _rate_windows[bucket]
+        while entries and entries[0] <= now - window_seconds:
+            entries.popleft()
+        if len(entries) >= limit:
+            return True
+        entries.append(now)
+        if len(_rate_windows) > 10000:
+            for key in [k for k, v in _rate_windows.items() if not v]:
+                _rate_windows.pop(key, None)
+        return False
+
+
+def _reset_rate_limits() -> None:
+    with _rate_lock:
+        _rate_windows.clear()
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+@app.middleware("http")
+async def security_and_limits(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > settings.max_request_bytes:
+                return JSONResponse({"detail": "Request body too large"}, status_code=413)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+
+    if settings.rate_limit_enabled:
+        ip = _client_ip(request)
+        path = request.url.path
+        if path == "/api/auth/register":
+            limit = settings.register_rate_limit_per_minute
+        elif path == "/api/auth/login":
+            limit = settings.auth_rate_limit_per_minute
+        elif path.startswith("/api/sessions/") and path.endswith("/run"):
+            limit = settings.code_run_rate_limit_per_minute
+        else:
+            limit = None
+        if limit and _rate_limited(f"{ip}:{path}", limit):
+            return JSONResponse(
+                {"detail": "Too many requests. Please try again later."},
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(self), microphone=(self), display-capture=(self)"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -69,16 +189,16 @@ class Register(BaseModel):
 
 class Login(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=1, max_length=128)
 
 
 class ProfileUpdate(BaseModel):
-    full_name: str | None = None
-    headline: str | None = None
-    bio: str | None = None
-    skills: str | None = None
-    avatar_url: str | None = None
-    timezone: str | None = None
+    full_name: str | None = Field(default=None, max_length=120)
+    headline: str | None = Field(default=None, max_length=200)
+    bio: str | None = Field(default=None, max_length=5000)
+    skills: str | None = Field(default=None, max_length=2000)
+    avatar_url: str | None = Field(default=None, max_length=500)
+    timezone: str | None = Field(default=None, max_length=80)
     hourly_rate: int | None = Field(default=None, ge=0, le=10000)
     is_available: bool | None = None
 
@@ -116,13 +236,13 @@ class ReviewCreate(BaseModel):
 
 class GoalCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
     due_at: datetime | None = None
 
 
 class GoalUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=200)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
     status: GoalStatus | None = None
     due_at: datetime | None = None
 
@@ -153,7 +273,7 @@ class PackageCreate(BaseModel):
 class ResourceCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     url: str = Field(min_length=1, max_length=1000)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
 
 
 class DirectMessageCreate(BaseModel):
@@ -181,7 +301,65 @@ def enum_value(value) -> str:
     return value.value if hasattr(value, "value") else str(value)
 
 
-def user_out(user: User, db: Session | None = None) -> dict:
+def clean_text(value: str | None, label: str, max_length: int) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise HTTPException(422, f"{label} is required")
+    return cleaned[:max_length]
+
+
+def clean_optional(value: str | None, max_length: int) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()[:max_length]
+    return cleaned or None
+
+
+def clamp_int(value, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def mentor_stats(db: Session, ids: list[int]) -> dict[int, tuple[float | None, int, int]]:
+    """Batch rating/session counters for a list of mentor IDs (avoids N+1)."""
+    if not ids:
+        return {}
+    stats: dict[int, list] = {uid: [None, 0, 0] for uid in ids}
+    for uid, avg, count in (
+        db.query(Review.reviewee_id, func.avg(Review.rating), func.count(Review.id))
+        .filter(Review.reviewee_id.in_(ids))
+        .group_by(Review.reviewee_id)
+        .all()
+    ):
+        stats[uid][0] = avg
+        stats[uid][1] = count
+    for uid, count in (
+        db.query(MentorSession.mentor_id, func.count(MentorSession.id))
+        .filter(
+            MentorSession.mentor_id.in_(ids),
+            MentorSession.status == SessionStatus.ended.value,
+        )
+        .group_by(MentorSession.mentor_id)
+        .all()
+    ):
+        stats[uid][2] = count
+    return {
+        uid: (
+            round(float(values[0]), 2) if values[0] is not None else None,
+            int(values[1] or 0),
+            int(values[2] or 0),
+        )
+        for uid, values in stats.items()
+    }
+
+
+def user_out(
+    user: User,
+    db: Session | None = None,
+    stats: tuple[float | None, int, int] | None = None,
+) -> dict:
     data = {
         "id": user.id,
         "email": user.email,
@@ -196,23 +374,10 @@ def user_out(user: User, db: Session | None = None) -> dict:
         "is_available": user.is_available,
         "created_at": user.created_at.isoformat() if user.created_at else None,
     }
-    if db is not None and enum_value(user.role) == Role.mentor.value:
-        stats = (
-            db.query(func.avg(Review.rating), func.count(Review.id))
-            .filter(Review.reviewee_id == user.id)
-            .one()
-        )
-        data["rating"] = round(float(stats[0]), 2) if stats[0] is not None else None
-        data["review_count"] = int(stats[1] or 0)
-        data["sessions_completed"] = int(
-            db.query(func.count(MentorSession.id))
-            .filter(
-                MentorSession.mentor_id == user.id,
-                MentorSession.status == SessionStatus.ended.value,
-            )
-            .scalar()
-            or 0
-        )
+    if enum_value(user.role) == Role.mentor.value and (stats is not None or db is not None):
+        if stats is None:
+            stats = mentor_stats(db, [user.id]).get(user.id, (None, 0, 0))
+        data["rating"], data["review_count"], data["sessions_completed"] = stats
     return data
 
 
@@ -262,7 +427,49 @@ def require_future(value: datetime, label: str = "Time") -> datetime:
     return value
 
 
+def _apply_code_limits(
+    timeout_seconds: int, memory_mb: int, run_uid: int | None, limit_address_space: bool
+):
+    """Return a preexec_fn applying POSIX resource limits (runs in the child)."""
+
+    def apply_limits() -> None:
+        if _resource is not None:
+            memory = max(64, memory_mb) * 1024 * 1024
+            cpu = max(1, int(timeout_seconds))
+            limits = [
+                (_resource.RLIMIT_CPU, (cpu, cpu + 1)),
+                (_resource.RLIMIT_FSIZE, (1_000_000, 1_000_000)),
+                (_resource.RLIMIT_CORE, (0, 0)),
+                (_resource.RLIMIT_NOFILE, (64, 64)),
+            ]
+            # Node reserves several GB of virtual address space for V8 while
+            # using far less resident memory, so cap its heap via a CLI flag
+            # instead of RLIMIT_AS.
+            if limit_address_space:
+                limits.append((_resource.RLIMIT_AS, (memory, memory)))
+            for kind, value in limits:
+                try:
+                    _resource.setrlimit(kind, value)
+                except (ValueError, OSError):
+                    pass
+        if run_uid is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                os.setgid(run_uid)
+                os.setuid(run_uid)
+            except OSError:
+                pass
+
+    return apply_limits
+
+
 def run_code(language: str, code: str) -> dict:
+    """Run user code with resource limits.
+
+    This is not a security sandbox: the child still runs as the API user and
+    can read files the API process can read. Keep ``CODE_EXECUTION_ENABLED``
+    off in production unless the API runs inside a dedicated container or an
+    isolated execution service.
+    """
     if not settings.code_execution_enabled:
         raise HTTPException(503, "Code execution is disabled on this server")
     if not code.strip():
@@ -272,47 +479,75 @@ def run_code(language: str, code: str) -> dict:
 
     started = time.perf_counter()
     suffix = ".py" if language == "python" else ".js"
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "TMP": os.environ.get("TEMP", ""),
-        "TEMP": os.environ.get("TEMP", ""),
-        "TMPDIR": os.environ.get("TEMP", ""),
-    }
-    if os.environ.get("SYSTEMROOT"):
-        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    timeout_seconds = max(1, settings.code_timeout_seconds)
+    posix = os.name == "posix"
 
     def clip(text: str) -> str:
         return text[-20000:] if len(text) > 20000 else text
 
     with tempfile.TemporaryDirectory(prefix="mentor-run-") as tmp:
+        if posix and settings.code_run_uid is not None:
+            os.chmod(tmp, 0o777)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": tmp,
+            "TMP": tmp,
+            "TEMP": tmp,
+            "TMPDIR": tmp,
+        }
+        if os.environ.get("SYSTEMROOT"):
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
         program = Path(tmp) / f"program{suffix}"
         program.write_text(code, encoding="utf-8")
-        command = [sys.executable, str(program)] if language == "python" else ["node", str(program)]
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=tmp,
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=settings.code_timeout_seconds,
+        if language == "python":
+            command = [sys.executable, str(program)]
+        else:
+            heap_mb = max(64, settings.code_memory_limit_mb)
+            command = ["node", f"--max-old-space-size={heap_mb}", str(program)]
+        popen_kwargs: dict = {
+            "cwd": tmp,
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "errors": "replace",
+        }
+        if posix:
+            popen_kwargs["start_new_session"] = True
+            popen_kwargs["preexec_fn"] = _apply_code_limits(
+                timeout_seconds,
+                settings.code_memory_limit_mb,
+                settings.code_run_uid,
+                limit_address_space=(language == "python"),
             )
-            stdout, stderr, exit_code = proc.stdout, proc.stderr, proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout or ""
-            stderr = (exc.stderr or "") + f"\nExecution timed out after {settings.code_timeout_seconds}s"
-            if isinstance(stdout, bytes):
-                stdout = stdout.decode("utf-8", "replace")
-            if isinstance(stderr, bytes):
-                stderr = stderr.decode("utf-8", "replace")
-            exit_code = 124
+        try:
+            proc = subprocess.Popen(command, **popen_kwargs)
         except FileNotFoundError:
-            raise HTTPException(503, f"{language.title()} runtime is not installed")
+            raise HTTPException(503, f"{language.title()} runtime is not installed") from None
+
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            if posix:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+            else:
+                proc.kill()
+            stdout, stderr = proc.communicate()
+            stderr = (stderr or "") + f"\nExecution timed out after {timeout_seconds}s"
+            exit_code = 124
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
     return {
-        "stdout": clip(stdout),
-        "stderr": clip(stderr),
+        "stdout": clip(stdout or ""),
+        "stderr": clip(stderr or ""),
         "exit_code": exit_code,
         "duration_ms": int((time.perf_counter() - started) * 1000),
     }
@@ -323,30 +558,97 @@ def run_code(language: str, code: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
+class Connection:
+    """A room member with a single ordered sender task.
+
+    Serializing sends per socket avoids concurrent ``send_json`` calls and
+    lets broadcasts stay non-blocking: a slow client fills its bounded queue
+    and is disconnected instead of stalling everyone else in the room.
+    """
+
+    def __init__(self, websocket: WebSocket, max_queue: int = 1024) -> None:
+        self.websocket = websocket
+        self.queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=max_queue)
+        self.closed = False
+        self.sender_task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self.sender_task = asyncio.create_task(self._sender())
+
+    async def _sender(self) -> None:
+        try:
+            while True:
+                payload = await self.queue.get()
+                if payload is None:
+                    break
+                await self.websocket.send_json(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.closed = True
+            logger.info("Realtime send failed; connection marked closed")
+
+    def enqueue(self, payload: dict) -> bool:
+        if self.closed:
+            return False
+        try:
+            self.queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            self.closed = True
+            return False
+        return True
+
+    async def send(self, payload: dict) -> bool:
+        if not self.enqueue(payload):
+            await self.close(code=1013)
+            return False
+        return True
+
+    async def close(self, code: int = 1000) -> None:
+        self.closed = True
+        task, self.sender_task = self.sender_task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        try:
+            await self.websocket.close(code=code)
+        except Exception:
+            pass
+
+
 class Hub:
     def __init__(self) -> None:
-        self.rooms: dict[int, set[WebSocket]] = {}
+        self.rooms: dict[int, set[Connection]] = {}
 
-    async def connect(self, room: int, websocket: WebSocket) -> None:
+    async def connect(
+        self, room: int, websocket: WebSocket, init_payload: dict | None = None
+    ) -> Connection:
         await websocket.accept()
-        self.rooms.setdefault(room, set()).add(websocket)
+        connection = Connection(websocket)
+        if init_payload is not None:
+            connection.enqueue(init_payload)
+        self.rooms.setdefault(room, set()).add(connection)
+        connection.start()
+        return connection
 
-    def disconnect(self, room: int, websocket: WebSocket) -> None:
-        self.rooms.get(room, set()).discard(websocket)
+    def disconnect(self, room: int, connection: Connection) -> None:
+        self.rooms.get(room, set()).discard(connection)
         if not self.rooms.get(room):
             self.rooms.pop(room, None)
 
-    async def broadcast(self, room: int, payload: dict, exclude: WebSocket | None = None) -> None:
-        dead = []
-        for websocket in tuple(self.rooms.get(room, set())):
-            if websocket is exclude:
+    async def broadcast(
+        self, room: int, payload: dict, exclude: Connection | None = None
+    ) -> None:
+        for connection in tuple(self.rooms.get(room, set())):
+            if connection is exclude:
                 continue
-            try:
-                await websocket.send_json(payload)
-            except Exception:
-                dead.append(websocket)
-        for websocket in dead:
-            self.disconnect(room, websocket)
+            if not connection.enqueue(payload):
+                logger.warning("Disconnecting slow realtime client in room %s", room)
+                self.disconnect(room, connection)
+                asyncio.create_task(connection.close(code=1013))
 
 
 hub = Hub()
@@ -376,10 +678,14 @@ def register(data: Register, db: Session = Depends(get_db)):
         email=email,
         password_hash=hash_password(data.password),
         role=data.role.value,
-        full_name=data.full_name,
+        full_name=clean_optional(data.full_name, 120),
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Email already registered") from None
     db.refresh(user)
     return {
         "access_token": make_token(user),
@@ -409,6 +715,11 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
 def update_profile(
     data: ProfileUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)
 ):
+    if data.avatar_url is not None:
+        avatar = data.avatar_url.strip()
+        if avatar and not avatar.startswith(("http://", "https://")):
+            raise HTTPException(422, "Avatar URL must start with http:// or https://")
+        data.avatar_url = avatar or None
     for field in (
         "full_name",
         "headline",
@@ -422,8 +733,8 @@ def update_profile(
         value = getattr(data, field)
         if value is not None:
             setattr(user, field, value.strip() if isinstance(value, str) else value)
-    if user.timezone and len(user.timezone) > 80:
-        raise HTTPException(422, "Timezone is too long")
+    if not user.timezone:
+        user.timezone = "UTC"
     db.commit()
     db.refresh(user)
     return user_out(user, db)
@@ -467,9 +778,11 @@ def mentors(
     if skill:
         query = query.filter(func.lower(func.coalesce(User.skills, "")).like(f"%{skill.lower()}%"))
 
+    rows = query.order_by(User.created_at.desc()).limit(500).all()
+    stats = mentor_stats(db, [mentor.id for mentor in rows])
     results = []
-    for mentor in query.order_by(User.created_at.desc()).all():
-        item = user_out(mentor, db)
+    for mentor in rows:
+        item = user_out(mentor, stats=stats.get(mentor.id, (None, 0, 0)))
         if min_rating and (item.get("rating") or 0) < min_rating:
             continue
         results.append(item)
@@ -516,6 +829,9 @@ def mentor_detail(mentor_id: int, user: User = Depends(current_user), db: Sessio
 
 @app.get("/api/mentors/{mentor_id}/reviews")
 def mentor_reviews(mentor_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    mentor = db.get(User, mentor_id)
+    if not mentor or enum_value(mentor.role) != Role.mentor.value:
+        raise HTTPException(404, "Mentor not found")
     return [
         {
             "id": review.id,
@@ -545,11 +861,27 @@ def mentor_packages(mentor_id: int, user: User = Depends(current_user), db: Sess
 def create_package(data: PackageCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     if enum_value(user.role) != Role.mentor.value:
         raise HTTPException(403, "Mentors only")
-    p = MentorPackage(mentor_id=user.id, name=data.name.strip(), description=(data.description.strip() if data.description else None),
-                      sessions_count=data.sessions_count, session_minutes=data.session_minutes, price_cents=data.price_cents,
-                      currency=data.currency.upper().strip() or "USD", active=data.active)
-    db.add(p); db.commit(); db.refresh(p)
-    return {"id": p.id, "name": p.name, "sessions_count": p.sessions_count, "session_minutes": p.session_minutes, "price_cents": p.price_cents, "currency": p.currency, "active": p.active}
+    currency = clean_text(data.currency, "Currency", 10).upper()
+    if not currency.isalpha() or not (3 <= len(currency) <= 10):
+        raise HTTPException(422, "Currency must be a 3-10 letter code")
+    p = MentorPackage(
+        mentor_id=user.id,
+        name=clean_text(data.name, "Package name", 120),
+        description=clean_optional(data.description, 5000),
+        sessions_count=data.sessions_count,
+        session_minutes=data.session_minutes,
+        price_cents=data.price_cents,
+        currency=currency,
+        active=data.active,
+    )
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return {
+        "id": p.id, "name": p.name, "description": p.description,
+        "sessions_count": p.sessions_count, "session_minutes": p.session_minutes,
+        "price_cents": p.price_cents, "currency": p.currency, "active": p.active,
+    }
 
 
 @app.delete("/api/me/packages/{package_id}")
@@ -557,13 +889,18 @@ def delete_package(package_id: int, user: User = Depends(current_user), db: Sess
     p = db.get(MentorPackage, package_id)
     if not p or p.mentor_id != user.id:
         raise HTTPException(404, "Package not found")
-    db.delete(p); db.commit(); return {"deleted": True}
+    db.delete(p)
+    db.commit()
+    return {"deleted": True}
 
 
 @app.get("/api/mentors/{mentor_id}/availability")
 def mentor_availability(
     mentor_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)
 ):
+    mentor = db.get(User, mentor_id)
+    if not mentor or enum_value(mentor.role) != Role.mentor.value:
+        raise HTTPException(404, "Mentor not found")
     now = datetime.now(timezone.utc)
     slots = (
         db.query(AvailabilitySlot)
@@ -598,8 +935,11 @@ def add_availability(
     ends = as_utc(data.ends_at)
     if not ends or ends <= starts:
         raise HTTPException(422, "End time must be after start time")
-    if (ends - starts).total_seconds() < 15 * 60:
+    duration_seconds = (ends - starts).total_seconds()
+    if duration_seconds < 15 * 60:
         raise HTTPException(422, "Slots must be at least 15 minutes")
+    if duration_seconds > 12 * 60 * 60:
+        raise HTTPException(422, "Slots cannot be longer than 12 hours")
     overlap = (
         db.query(AvailabilitySlot)
         .filter(
@@ -677,10 +1017,14 @@ def direct_messages(
         .order_by(DirectMessage.created_at)
         .all()
     )
+    now = datetime.now(timezone.utc)
+    changed = False
     for row in rows:
         if row.recipient_id == user.id and row.read_at is None:
-            row.read_at = datetime.now(timezone.utc)
-    db.commit()
+            row.read_at = now
+            changed = True
+    if changed:
+        db.commit()
     return [
         {
             "id": row.id,
@@ -702,7 +1046,9 @@ def send_direct_message(
     if not db.get(User, data.recipient_id):
         raise HTTPException(404, "Recipient not found")
     message = DirectMessage(
-        sender_id=user.id, recipient_id=data.recipient_id, message=data.message.strip()[:5000]
+        sender_id=user.id,
+        recipient_id=data.recipient_id,
+        message=clean_text(data.message, "Message", 5000),
     )
     db.add(message)
     db.commit()
@@ -741,43 +1087,60 @@ def create_session(
         if data.mentor_id and data.mentor_id != user.id:
             raise HTTPException(403, "Mentors can only create their own sessions")
 
+    if role == Role.student.value:
+        if data.student_id not in (None, user.id):
+            raise HTTPException(403, "Students can only book for themselves")
+        student_id: int | None = user.id
+    else:
+        student_id = data.student_id
+        if student_id:
+            student = db.get(User, student_id)
+            if not student or enum_value(student.role) != Role.student.value:
+                raise HTTPException(404, "Student not found")
+
     if data.slot_id:
         slot = db.get(AvailabilitySlot, data.slot_id)
-        if not slot or slot.mentor_id != mentor_id or slot.is_booked:
+        if not slot or slot.mentor_id != mentor_id:
             raise HTTPException(409, "Selected slot is unavailable")
         scheduled = require_future(slot.starts_at, "Slot time")
         duration = max(15, min(240, int((as_utc(slot.ends_at) - scheduled).total_seconds() / 60)))
+        if slot.is_booked:
+            raise HTTPException(409, "Selected slot is unavailable")
+        # Atomic conditional claim prevents two students booking the same slot.
+        claimed = (
+            db.query(AvailabilitySlot)
+            .filter(AvailabilitySlot.id == slot.id, AvailabilitySlot.is_booked.is_(False))
+            .update({AvailabilitySlot.is_booked: True}, synchronize_session=False)
+        )
+        if claimed != 1:
+            db.rollback()
+            raise HTTPException(409, "Selected slot is unavailable")
     else:
         scheduled = require_future(data.scheduled_at, "Schedule") if data.scheduled_at else None
         duration = data.duration_minutes
 
-    student_id = data.student_id
-    if student_id:
-        student = db.get(User, student_id)
-        if not student or enum_value(student.role) != Role.student.value:
-            raise HTTPException(404, "Student not found")
-    elif role == Role.student.value:
-        student_id = user.id
-
     session = MentorSession(
         mentor_id=mentor_id,
         student_id=student_id,
-        slot_id=slot.id if slot else None,
-        title=(data.title or "1-on-1 mentoring session").strip()[:200],
-        agenda=(data.agenda.strip()[:5000] if data.agenda else None),
+        slot_id=slot.id if data.slot_id else None,
+        title=(clean_optional(data.title, 200) or "1-on-1 mentoring session"),
+        agenda=clean_optional(data.agenda, 5000),
         scheduled_at=scheduled,
         duration_minutes=duration,
     )
     db.add(session)
-    if slot:
-        slot.is_booked = True
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(session)
+    mentor = db.get(User, mentor_id)
     db.add(
         Message(
             session_id=session.id,
             sender_id=None,
-            message=f"Session created with {db.get(User, mentor_id).email}",
+            message=f"Session created with {mentor.email if mentor else 'mentor'}",
             kind="system",
         )
     )
@@ -820,14 +1183,35 @@ def join_session(
     auto_end(session, db)
     if session.status == SessionStatus.ended.value:
         raise HTTPException(409, "Session has ended")
+    if session.status == SessionStatus.cancelled.value:
+        raise HTTPException(409, "Session was cancelled")
     if session.scheduled_at:
         when = as_utc(session.scheduled_at)
         if when and when.timestamp() > datetime.now(timezone.utc).timestamp() + 60:
             raise HTTPException(409, "Session is not open yet")
-    session.student_id = user.id
-    session.status = SessionStatus.active.value
-    if not session.start_time:
-        session.start_time = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    # Atomic join: only one student can claim an unassigned session.
+    claimed = (
+        db.query(MentorSession)
+        .filter(
+            MentorSession.id == session.id,
+            or_(MentorSession.student_id.is_(None), MentorSession.student_id == user.id),
+            MentorSession.status.notin_(
+                [SessionStatus.ended.value, SessionStatus.cancelled.value]
+            ),
+        )
+        .update(
+            {
+                MentorSession.student_id: user.id,
+                MentorSession.status: SessionStatus.active.value,
+                MentorSession.start_time: func.coalesce(MentorSession.start_time, now),
+            },
+            synchronize_session=False,
+        )
+    )
+    if claimed != 1:
+        db.rollback()
+        raise HTTPException(409, "Session is no longer available")
     db.commit()
     db.refresh(session)
     db.add(
@@ -847,6 +1231,8 @@ def end_session(
     session_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)
 ):
     session = participant(db.get(MentorSession, session_id), user)
+    if session.status == SessionStatus.cancelled.value:
+        raise HTTPException(409, "Cancelled sessions cannot be ended")
     if session.status != SessionStatus.ended.value:
         session.status = SessionStatus.ended.value
         session.ended_at = datetime.now(timezone.utc)
@@ -874,17 +1260,18 @@ def update_session(
     db: Session = Depends(get_db),
 ):
     session = participant(db.get(MentorSession, session_id), user)
-    if session.status == SessionStatus.ended.value:
-        raise HTTPException(409, "Ended sessions cannot be edited")
+    if session.status in (SessionStatus.ended.value, SessionStatus.cancelled.value):
+        raise HTTPException(409, "Ended or cancelled sessions cannot be edited")
     if data.title is not None:
-        session.title = data.title.strip()[:200] or session.title
+        session.title = clean_optional(data.title, 200) or session.title
     if data.agenda is not None:
-        session.agenda = data.agenda.strip()[:5000]
+        session.agenda = clean_optional(data.agenda, 5000)
     if data.scheduled_at is not None:
         session.scheduled_at = require_future(data.scheduled_at, "Schedule")
     if data.duration_minutes is not None:
         session.duration_minutes = data.duration_minutes
-    db.commit(); db.refresh(session)
+    db.commit()
+    db.refresh(session)
     return session_out(session)
 
 
@@ -893,6 +1280,8 @@ def cancel_session(session_id: int, user: User = Depends(current_user), db: Sess
     session = participant(db.get(MentorSession, session_id), user)
     if session.status == SessionStatus.ended.value:
         raise HTTPException(409, "Session already ended")
+    if session.status == SessionStatus.cancelled.value:
+        return session_out(session)
     session.status = SessionStatus.cancelled.value
     session.cancelled_at = datetime.now(timezone.utc)
     if session.slot_id:
@@ -900,15 +1289,22 @@ def cancel_session(session_id: int, user: User = Depends(current_user), db: Sess
         if slot:
             slot.is_booked = False
     db.add(Message(session_id=session.id, sender_id=None, message="Session cancelled", kind="system"))
-    db.commit(); db.refresh(session)
+    db.commit()
+    db.refresh(session)
     return session_out(session)
 
 
 @app.post("/api/sessions/{session_id}/action-items", status_code=201)
 def add_action_item(session_id: int, data: ActionItemCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     participant(db.get(MentorSession, session_id), user)
-    item = SessionActionItem(session_id=session_id, owner_id=user.id, title=data.title.strip()[:200])
-    db.add(item); db.commit(); db.refresh(item)
+    item = SessionActionItem(
+        session_id=session_id,
+        owner_id=user.id,
+        title=clean_text(data.title, "Title", 200),
+    )
+    db.add(item)
+    db.commit()
+    db.refresh(item)
     return {"id": item.id, "title": item.title, "is_done": item.is_done, "created_at": item.created_at.isoformat()}
 
 
@@ -925,9 +1321,12 @@ def update_action_item(session_id: int, item_id: int, data: ActionItemUpdate, us
     item = db.get(SessionActionItem, item_id)
     if not item or item.session_id != session_id:
         raise HTTPException(404, "Action item not found")
-    if data.title is not None: item.title = data.title.strip()[:200]
-    if data.is_done is not None: item.is_done = data.is_done
-    db.commit(); db.refresh(item)
+    if data.title is not None:
+        item.title = clean_text(data.title, "Title", 200)
+    if data.is_done is not None:
+        item.is_done = data.is_done
+    db.commit()
+    db.refresh(item)
     return {"id": item.id, "title": item.title, "is_done": item.is_done}
 
 
@@ -1003,6 +1402,8 @@ def run_session_code(
     auto_end(session, db)
     if session.status == SessionStatus.ended.value:
         raise HTTPException(409, "Session has ended")
+    if session.status == SessionStatus.cancelled.value:
+        raise HTTPException(409, "Session was cancelled")
     result = run_code(data.language, data.code)
     run = CodeRun(
         session_id=session_id,
@@ -1070,8 +1471,8 @@ def add_goal(
     goal = Goal(
         session_id=session_id,
         owner_id=user.id,
-        title=data.title.strip()[:200],
-        description=data.description,
+        title=clean_text(data.title, "Title", 200),
+        description=clean_optional(data.description, 5000),
         due_at=as_utc(data.due_at),
     )
     db.add(goal)
@@ -1099,10 +1500,14 @@ def update_goal(
     goal = db.get(Goal, goal_id)
     if not goal or goal.session_id != session_id:
         raise HTTPException(404, "Goal not found")
-    for field in ("title", "description", "status", "due_at"):
-        value = getattr(data, field)
-        if value is not None:
-            setattr(goal, field, value.value if hasattr(value, "value") else value)
+    if data.title is not None:
+        goal.title = clean_text(data.title, "Title", 200)
+    if data.description is not None:
+        goal.description = clean_optional(data.description, 5000)
+    if data.status is not None:
+        goal.status = data.status.value
+    if data.due_at is not None:
+        goal.due_at = as_utc(data.due_at)
     db.commit()
     db.refresh(goal)
     return {
@@ -1158,7 +1563,9 @@ def add_note(
 ):
     participant(db.get(MentorSession, session_id), user)
     note = SessionNote(
-        session_id=session_id, author_id=user.id, content=data.content.strip()[:10000]
+        session_id=session_id,
+        author_id=user.id,
+        content=clean_text(data.content, "Note content", 10000),
     )
     db.add(note)
     db.commit()
@@ -1205,9 +1612,9 @@ def add_resource(
     resource = Resource(
         session_id=session_id,
         author_id=user.id,
-        title=data.title.strip()[:200],
+        title=clean_text(data.title, "Title", 200),
         url=url[:1000],
-        description=data.description,
+        description=clean_optional(data.description, 5000),
     )
     db.add(resource)
     db.commit()
@@ -1221,6 +1628,42 @@ def add_resource(
     }
 
 
+def parse_whiteboard_payload(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def normalize_whiteboard_payload(raw) -> dict | None:
+    """Validate and bound client whiteboard data. Returns None if invalid."""
+    if not isinstance(raw, dict):
+        return None
+    points = raw.get("points")
+    if points is None:
+        return {}
+    if not isinstance(points, list) or len(points) > 5000:
+        return None
+    clean_points = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return None
+        x, y = point
+        if (
+            isinstance(x, bool)
+            or isinstance(y, bool)
+            or not isinstance(x, (int, float))
+            or not isinstance(y, (int, float))
+        ):
+            return None
+        clean_points.append([round(float(x), 2), round(float(y), 2)])
+    encoded = json.dumps({"points": clean_points})
+    if len(encoded) > 50000:
+        return None
+    return {"points": clean_points}
+
+
 @app.get("/api/sessions/{session_id}/whiteboard")
 def get_whiteboard(
     session_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)
@@ -1230,7 +1673,7 @@ def get_whiteboard(
         {
             "id": event.id,
             "event_type": event.event_type,
-            "payload": json.loads(event.payload or "{}"),
+            "payload": parse_whiteboard_payload(event.payload),
             "created_at": event.created_at.isoformat(),
         }
         for event in db.query(WhiteboardEvent)
@@ -1269,10 +1712,14 @@ def add_review(
         reviewer_id=user.id,
         reviewee_id=reviewee_id,
         rating=data.rating,
-        comment=data.comment,
+        comment=clean_optional(data.comment, 4000),
     )
     db.add(review)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "You already reviewed this session") from None
     db.refresh(review)
     return {
         "id": review.id,
@@ -1297,7 +1744,12 @@ async def session_ws(
 ):
     user = None
     try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+        payload = jwt.decode(
+            token,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["sub", "exp"]},
+        )
         user = db.get(User, int(payload["sub"]))
         session = db.get(MentorSession, session_id)
         if not user or not session or user.id not in (session.mentor_id, session.student_id):
@@ -1307,138 +1759,180 @@ async def session_ws(
         if session.status == SessionStatus.ended.value:
             await websocket.close(code=4409)
             return
+        if session.status == SessionStatus.cancelled.value:
+            await websocket.close(code=4409)
+            return
     except Exception:
         await websocket.close(code=4401)
         return
 
-    await hub.connect(session_id, websocket)
-    await websocket.send_json(
+    connection = await hub.connect(
+        session_id,
+        websocket,
         {
             "type": "init",
             "code": session.code,
             "language": session.language,
             "user_id": user.id,
             "title": session.title,
-        }
+        },
     )
+    window_start = time.monotonic()
+    window_count = 0
     try:
         while True:
-            data = await websocket.receive_json()
+            try:
+                frame = await websocket.receive()
+            except Exception:
+                break
+            if frame.get("type") == "websocket.disconnect":
+                break
+            raw = frame.get("text")
+            if raw is None:
+                raw = frame.get("bytes") or b""
+            if len(raw) > settings.max_request_bytes:
+                await websocket.close(code=1009)
+                break
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                # Malformed JSON: drop it and keep the socket.
+                continue
+
+            now = time.monotonic()
+            if now - window_start > 10:
+                window_start = now
+                window_count = 0
+            window_count += 1
+            if window_count > settings.ws_messages_per_10s:
+                await websocket.close(code=4429)
+                break
+
             if not isinstance(data, dict):
                 continue
             kind = data.get("type")
 
-            if kind == "chat":
-                message = str(data.get("message", "")).strip()[:5000]
-                if not message:
-                    continue
-                chat_kind = "code" if data.get("kind") == "code" else "text"
-                chat = Message(
-                    session_id=session_id,
-                    sender_id=user.id,
-                    message=message,
-                    kind=chat_kind,
-                )
-                db.add(chat)
-                db.commit()
-                db.refresh(chat)
-                await hub.broadcast(
-                    session_id,
-                    {
-                        "type": "chat",
-                        "id": chat.id,
-                        "sender_id": user.id,
-                        "message": message,
-                        "kind": chat_kind,
-                        "timestamp": chat.timestamp.isoformat(),
-                    },
-                )
-            elif kind == "code":
-                session.code = str(data.get("code", ""))[:200000]
-                db.commit()
-                await hub.broadcast(
-                    session_id,
-                    {"type": "code", "code": session.code, "sender_id": user.id},
-                    exclude=websocket,
-                )
-            elif kind == "language":
-                language = data.get("language")
-                if language not in ("javascript", "python"):
-                    continue
-                session.language = language
-                db.commit()
-                await hub.broadcast(
-                    session_id,
-                    {"type": "language", "language": language, "sender_id": user.id},
-                    exclude=websocket,
-                )
-            elif kind == "snapshot":
-                snapshot = CodeSnapshot(
-                    session_id=session_id,
-                    author_id=user.id,
-                    code=session.code,
-                    language=session.language,
-                )
-                db.add(snapshot)
-                db.commit()
-                db.refresh(snapshot)
-                await websocket.send_json(
-                    {
-                        "type": "snapshot_saved",
-                        "id": snapshot.id,
-                        "created_at": snapshot.created_at.isoformat(),
-                    }
-                )
-            elif kind == "cursor":
-                position = data.get("position", {})
-                line = (
-                    max(1, min(100000, int(position.get("lineNumber", 1))))
-                    if isinstance(position, dict)
-                    else 1
-                )
-                column = (
-                    max(1, min(10000, int(position.get("column", 1))))
-                    if isinstance(position, dict)
-                    else 1
-                )
-                await hub.broadcast(
-                    session_id,
-                    {
-                        "type": "cursor",
-                        "position": {"lineNumber": line, "column": column},
-                        "sender_id": user.id,
-                    },
-                    exclude=websocket,
-                )
-            elif kind == "whiteboard":
-                event_type = "clear" if data.get("event_type") == "clear" else "stroke"
-                payload = json.dumps(data.get("payload") or {})[:50000]
-                event = WhiteboardEvent(
-                    session_id=session_id,
-                    author_id=user.id,
-                    event_type=event_type,
-                    payload=payload,
-                )
-                db.add(event)
-                db.commit()
-                db.refresh(event)
-                await hub.broadcast(
-                    session_id,
-                    {
-                        "type": "whiteboard",
-                        "event_type": event_type,
-                        "payload": data.get("payload") or {},
-                        "sender_id": user.id,
-                        "created_at": event.created_at.isoformat(),
-                    },
-                    exclude=websocket,
-                )
-            elif kind in ("offer", "answer", "ice"):
-                await hub.broadcast(
-                    session_id, {**data, "sender_id": user.id}, exclude=websocket
-                )
-    except WebSocketDisconnect:
-        pass
+            try:
+                if kind == "chat":
+                    message = str(data.get("message", "")).strip()[:5000]
+                    if not message:
+                        continue
+                    chat_kind = "code" if data.get("kind") == "code" else "text"
+                    chat = Message(
+                        session_id=session_id,
+                        sender_id=user.id,
+                        message=message,
+                        kind=chat_kind,
+                    )
+                    db.add(chat)
+                    db.commit()
+                    db.refresh(chat)
+                    await hub.broadcast(
+                        session_id,
+                        {
+                            "type": "chat",
+                            "id": chat.id,
+                            "sender_id": user.id,
+                            "message": message,
+                            "kind": chat_kind,
+                            "timestamp": chat.timestamp.isoformat(),
+                        },
+                        exclude=connection,
+                    )
+                elif kind == "code":
+                    session.code = str(data.get("code", ""))[:200000]
+                    db.commit()
+                    await hub.broadcast(
+                        session_id,
+                        {"type": "code", "code": session.code, "sender_id": user.id},
+                        exclude=connection,
+                    )
+                elif kind == "language":
+                    language = data.get("language")
+                    if language not in ("javascript", "python"):
+                        continue
+                    session.language = language
+                    db.commit()
+                    await hub.broadcast(
+                        session_id,
+                        {"type": "language", "language": language, "sender_id": user.id},
+                        exclude=connection,
+                    )
+                elif kind == "snapshot":
+                    db.refresh(session)
+                    snapshot = CodeSnapshot(
+                        session_id=session_id,
+                        author_id=user.id,
+                        code=session.code,
+                        language=session.language,
+                    )
+                    db.add(snapshot)
+                    db.commit()
+                    db.refresh(snapshot)
+                    if not await connection.send(
+                        {
+                            "type": "snapshot_saved",
+                            "id": snapshot.id,
+                            "created_at": snapshot.created_at.isoformat(),
+                        }
+                    ):
+                        break
+                elif kind == "cursor":
+                    position = data.get("position", {})
+                    if not isinstance(position, dict):
+                        position = {}
+                    line = clamp_int(position.get("lineNumber"), 1, 1, 100000)
+                    column = clamp_int(position.get("column"), 1, 1, 10000)
+                    await hub.broadcast(
+                        session_id,
+                        {
+                            "type": "cursor",
+                            "position": {"lineNumber": line, "column": column},
+                            "sender_id": user.id,
+                        },
+                        exclude=connection,
+                    )
+                elif kind == "whiteboard":
+                    event_type = "clear" if data.get("event_type") == "clear" else "stroke"
+                    normalized = normalize_whiteboard_payload(data.get("payload") or {})
+                    if normalized is None:
+                        if not await connection.send(
+                            {"type": "error", "message": "Invalid whiteboard payload"}
+                        ):
+                            break
+                        continue
+                    if event_type == "clear":
+                        normalized = {}
+                    event = WhiteboardEvent(
+                        session_id=session_id,
+                        author_id=user.id,
+                        event_type=event_type,
+                        payload=json.dumps(normalized),
+                    )
+                    db.add(event)
+                    db.commit()
+                    db.refresh(event)
+                    await hub.broadcast(
+                        session_id,
+                        {
+                            "type": "whiteboard",
+                            "event_type": event_type,
+                            "payload": normalized,
+                            "sender_id": user.id,
+                            "created_at": event.created_at.isoformat(),
+                        },
+                        exclude=connection,
+                    )
+                elif kind in ("offer", "answer", "ice"):
+                    await hub.broadcast(
+                        session_id, {**data, "sender_id": user.id}, exclude=websocket
+                    )
+            except WebSocketDisconnect:
+                break
+            except Exception:
+                db.rollback()
+                logger.exception("Failed to process websocket message")
     finally:
-        hub.disconnect(session_id, websocket)
+        hub.disconnect(session_id, connection)
+        await connection.close()
         db.close()

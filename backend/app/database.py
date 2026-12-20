@@ -1,6 +1,6 @@
 from urllib.parse import quote, unquote
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
@@ -37,14 +37,58 @@ def _normalize_database_url(raw: str) -> str:
 
 
 database_url = _normalize_database_url(settings.database_url)
-connect_args = (
-    {"check_same_thread": False}
-    if database_url.startswith("sqlite")
-    else {"prepare_threshold": None}
-    if database_url.startswith("postgresql+psycopg://")
-    else {}
+is_sqlite = database_url.startswith("sqlite")
+
+def _pool_setting(name: str, sqlite_default: int, postgres_default: int) -> int:
+    # SQLite connections are cheap; Postgres connections are bounded by the
+    # server's max_connections/PgBouncer limits, so use smaller defaults there.
+    if name in settings.model_fields_set:
+        return int(getattr(settings, name))
+    return sqlite_default if is_sqlite else postgres_default
+
+
+pool_kwargs = {
+    "pool_size": max(1, _pool_setting("db_pool_size", 40, 10)),
+    "max_overflow": max(0, _pool_setting("db_max_overflow", 100, 20)),
+    "pool_timeout": max(1, settings.db_pool_timeout),
+}
+
+if is_sqlite:
+    # Longer busy timeout so concurrent writers wait instead of failing with
+    # "database is locked" under load.
+    connect_args = {"check_same_thread": False, "timeout": 30}
+    engine_kwargs: dict = {**pool_kwargs}
+elif database_url.startswith("postgresql+psycopg://"):
+    # prepare_threshold=None is required for PgBouncer/Supabase transaction pooling.
+    connect_args = {"prepare_threshold": None}
+    engine_kwargs = {**pool_kwargs, "pool_recycle": 1800}
+else:
+    connect_args = {}
+    engine_kwargs = {}
+
+engine = create_engine(
+    database_url, pool_pre_ping=True, connect_args=connect_args, **engine_kwargs
 )
-engine = create_engine(database_url, pool_pre_ping=True, connect_args=connect_args)
+
+if is_sqlite:
+
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            # journal_mode=WAL is persistent for the database file. Setting it
+            # on every new connection serializes on a write lock under load,
+            # so it is applied once below instead.
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=30000")
+        finally:
+            cursor.close()
+
+    with engine.connect() as _conn:
+        _conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+
+
 DBSession = sessionmaker(bind=engine, expire_on_commit=False)
 
 

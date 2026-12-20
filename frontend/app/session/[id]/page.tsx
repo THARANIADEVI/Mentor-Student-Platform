@@ -109,6 +109,7 @@ export default function Room() {
 
   useEffect(() => {
     const t = token(); if (!t) { router.replace("/"); return; }
+    if (!/^\d+$/.test(String(id))) { router.replace("/"); return; }
     const headers = { Authorization: `Bearer ${t}` };
     fetch(`${API}/api/me`, { headers }).then((r) => (r.ok ? r.json() : Promise.reject())).then(setUser).catch(() => router.replace("/"));
     fetch(`${API}/api/sessions/${id}`, { headers }).then(async (r) => {
@@ -125,14 +126,28 @@ export default function Room() {
     fetch(`${API}/api/sessions/${id}/messages`, { headers }).then((r) => (r.ok ? r.json() : [])).then(setMessages).catch(() => {});
     loadSideData().catch(() => {});
 
-    let disposed = false; let reconnectTimer: ReturnType<typeof setTimeout>;
+    let disposed = false; let reconnectTimer: ReturnType<typeof setTimeout>; let attempts = 0;
     const connect = () => {
       const sock = new WebSocket(`${API.replace(/^http/, "ws")}/ws/session/${id}?token=${encodeURIComponent(t)}`);
       ws.current = sock;
-      sock.onopen = () => setOnline(true);
-      sock.onclose = () => { setOnline(false); if (!disposed) reconnectTimer = setTimeout(connect, 2000); };
+      sock.onopen = () => { attempts = 0; setOnline(true); };
+      sock.onclose = (event) => {
+        setOnline(false);
+        if (disposed) return;
+        // Policy/auth failures should not trigger an endless reconnect loop.
+        if ([4401, 4403, 4409, 4429].includes(event.code)) {
+          if (event.code === 4409) setError("This session has ended or was cancelled.");
+          else if (event.code === 4429) setError("Too many realtime messages. Please slow down.");
+          return;
+        }
+        attempts += 1;
+        if (attempts > 20) { setError("Realtime connection lost. Reload the page to retry."); return; }
+        reconnectTimer = setTimeout(connect, Math.min(10000, 1000 * attempts));
+      };
       sock.onmessage = async (e) => {
-        const d = JSON.parse(e.data);
+        let d: any;
+        try { d = JSON.parse(e.data); } catch { return; }
+        if (d.type === "error") { setError(d.message || "Realtime error"); return; }
         if (d.type === "init") { setCode(d.code || ""); setLanguage(d.language || "javascript"); }
         if (d.type === "snapshot_saved") setSnapshotStatus("Snapshot saved");
         if (d.type === "chat") setMessages((m) => [...m, d]);
@@ -163,6 +178,8 @@ export default function Room() {
     };
     connect();
     return () => { disposed = true; clearTimeout(reconnectTimer); ws.current?.close(); pc.current?.close(); stream.current?.getTracks().forEach((t) => t.stop()); screen.current?.getTracks().forEach((t) => t.stop()); };
+    // loadSideData only closes over id/token, both covered by [id, router].
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, router]);
 
   function onEditorMount(ed: any) { editor.current = ed; ed.onDidChangeCursorPosition((e: any) => send({ type: "cursor", position: e.position })); }
@@ -316,7 +333,7 @@ export default function Room() {
 
           {tab === "resources" && <div className="flex-1 overflow-auto p-3 space-y-3">
             <form onSubmit={addResource} className="space-y-2"><input value={resourceTitle} onChange={(e) => setResourceTitle(e.target.value)} className="w-full border rounded-lg p-2" placeholder="Resource title" /><input value={resourceUrl} onChange={(e) => setResourceUrl(e.target.value)} className="w-full border rounded-lg p-2" placeholder="https://..." /><button className="bg-violet-600 text-white rounded-lg px-3 py-2">Add resource</button></form>
-            {resources.map((r) => <a key={r.id} href={r.url} target="_blank" className="block border rounded-xl p-3 text-sm hover:border-violet-300"><div className="font-medium">{r.title}</div><div className="text-xs text-gray-500 break-all">{r.url}</div></a>)}
+            {resources.map((r) => <a key={r.id} href={r.url} target="_blank" rel="noopener noreferrer" className="block border rounded-xl p-3 text-sm hover:border-violet-300"><div className="font-medium">{r.title}</div><div className="text-xs text-gray-500 break-all">{r.url}</div></a>)}
           </div>}
 
           {tab === "actions" && <div className="flex-1 overflow-auto p-3 space-y-3">

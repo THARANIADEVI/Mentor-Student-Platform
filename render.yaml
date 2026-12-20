@@ -15,6 +15,9 @@ services:
         generateValue: true
       - key: CORS_ORIGINS
         sync: false
+      - key: ENVIRONMENT
+        value: production
+      # CODE_EXECUTION_ENABLED defaults to false (not a security sandbox).
       - key: PYTHON_VERSION
         value: 3.12.7
 databases:

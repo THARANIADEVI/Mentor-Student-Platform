@@ -1,1 +1,1 @@
-from .main import app
+"""Mentor–Student Platform API package."""
